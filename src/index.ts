@@ -3,9 +3,23 @@ import {
   NatsConnection,
   ConnectionOptions,
   Subscription,
+  Stats, ServerInfo,
   Msg, Authenticator, jwtAuthenticator, DisconnectStatus, ReconnectStatus, ReconnectingStatus, ServerErrorStatus,
-  ClientPingStatus, StaleConnectionStatus, SlowConsumerStatus, CloseStatus, MsgCallback
+  ClientPingStatus, StaleConnectionStatus, SlowConsumerStatus, CloseStatus, MsgCallback,
+  MsgHdrs, headers as createHeaders
 } from '@nats-io/nats-core';
+
+/**
+ * Header name → value. A string array sends the header several times.
+ * `undefined` skips the header (use it in a per-call override to drop a default).
+ */
+export type HeaderValues = Record<string, string | string[] | undefined>;
+
+/**
+ * Headers sent with every `request` and `publish`. Pass a function to compute them
+ * at send time (e.g. a handshake that changes after login); it is called once per message.
+ */
+export type HeadersInput = HeaderValues | (() => HeaderValues | undefined);
 
 export interface MessagingConfig {
   servers: string | string[];
@@ -16,12 +30,14 @@ export interface MessagingConfig {
   maxReconnectAttempts?: number;
   reconnectTimeWaitMs?: number;
   pingIntervalMs?: number;
+  headers?: HeadersInput;
 }
 
 export interface BaseConnectionConfig {
   authType: string;
   servers: string[];
-  credentials: unknown
+  credentials: unknown;
+  headers?: HeadersInput;
 }
 
 export interface UserPassConnectionConfig extends BaseConnectionConfig {
@@ -49,6 +65,13 @@ export interface Options extends ConnectionOptions {
 
 export interface RequestOptions {
   timeout?: number;
+  /** Merged over the default headers; per-call values win per key. */
+  headers?: HeaderValues;
+}
+
+export interface PublishOptions {
+  /** Merged over the default headers; per-call values win per key. */
+  headers?: HeaderValues;
 }
 
 export interface StandardResponse<T = unknown> {
@@ -61,6 +84,16 @@ export interface StandardResponse<T = unknown> {
 export interface Message<T = unknown> {
   action: string;
   data: T
+}
+
+export type ConnectionState =
+  | 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'draining' | 'closed';
+
+export interface ConnectionStatus {
+  state: ConnectionState;
+  server: string | null;        // current server URL
+  stats: Stats | null;          // inBytes / outBytes / inMsgs / outMsgs
+  info: ServerInfo | null;      // server_id, version, max_payload, …
 }
 
 export type ActionHandler<T = unknown> = (channel: string, data: T) => void;
@@ -78,6 +111,7 @@ class MessagingService {
   private connectionOptions: Options = {} as Options
   private config: MessagingConfig = {} as MessagingConfig
   private defaultTimeout = 10000;
+  private defaultHeaders: HeadersInput | undefined = undefined;
 
   private subscriptions: Map<string, Promise<Subscription>> = new Map();
   private handlers = new Map<string, MsgCallback<Msg>>()
@@ -126,6 +160,7 @@ class MessagingService {
     } = config;
 
     this.config = config
+    if (config.headers !== undefined) this.defaultHeaders = config.headers
     this.connectionOptions = connectionOptions ?? {} as Options
     this.defaultTimeout = timeoutMs;
 
@@ -175,13 +210,42 @@ class MessagingService {
   ): Promise<TResponse> {
     const timeout = opt?.timeout ?? this.defaultTimeout;
     const conn = await this.getConn(timeout)
-    const res = await conn.request(channel, JSON.stringify(msg), { timeout });
+    const headers = this.buildHeaders(opt?.headers)
+    const res = await conn.request(channel, JSON.stringify(msg), headers ? { timeout, headers } : { timeout });
     return res.json<TResponse>();
   }
 
-  async publish(channel: string, msg: Message): Promise<void> {
+  async publish(channel: string, msg: Message, opt?: PublishOptions): Promise<void> {
     const conn = await this.getConn(this.defaultTimeout)
-    conn.publish(channel, JSON.stringify(msg));
+    const headers = this.buildHeaders(opt?.headers)
+    conn.publish(channel, JSON.stringify(msg), headers ? { headers } : undefined);
+  }
+
+  /**
+   * Replaces the default headers sent with every `request` and `publish`.
+   * Takes effect for messages sent after the call, including ones already
+   * waiting for the connection. Pass `undefined` to clear them.
+   */
+  setHeaders(headers: HeadersInput | undefined): void {
+    this.defaultHeaders = headers
+    // keep the stored config in sync, so reconnect() doesn't restore old headers
+    this.config = { ...this.config, headers }
+  }
+
+  // Built at send time (after the connection is ready), so a function input
+  // and setHeaders() always see the latest values.
+  private buildHeaders(perCall?: HeaderValues): MsgHdrs | undefined {
+    const defaults = typeof this.defaultHeaders === 'function' ? this.defaultHeaders() : this.defaultHeaders
+    const merged: HeaderValues = { ...defaults, ...perCall }
+    let hdrs: MsgHdrs | undefined
+    for (const [key, value] of Object.entries(merged)) {
+      if (value === undefined) continue
+      for (const v of Array.isArray(value) ? value : [value]) {
+        hdrs ??= createHeaders()
+        hdrs.append(key, v)
+      }
+    }
+    return hdrs
   }
 
   subscribe(
@@ -297,6 +361,44 @@ class MessagingService {
     return this.recovering
   }
 
+  getStatus(): ConnectionStatus {
+    const conn = this.conn
+    if (!conn) {
+      return { state: this.connecting ? 'connecting' : 'disconnected', server: null, stats: null, info: null }
+    }
+    const state: ConnectionState =
+      conn.isClosed() ? 'closed'
+        : conn.isDraining() ? 'draining'
+          : this.readyResolved ? 'connected'
+            : 'reconnecting'
+    return { state, server: conn.getServer(), stats: conn.stats(), info: conn.info ?? null }
+  }
+
+  /**
+   * Measures the round-trip time (RTT) to the NATS server: sends a PING and
+   * times how long the PONG takes to come back.
+   *
+   * Resolves to the RTT in milliseconds, or `null` if there is no usable
+   * connection (not connected, nats.js is reconnecting, or the ping failed).
+   * Never rejects.
+   *
+   * Rough guide for a browser client over WebSockets:
+   *   < 100 ms    good   (same region, healthy network)
+   *   100–300 ms  ok     (cross-region or mobile; noticeable but usable)
+   *   300–1000 ms bad    (congested or weak network; requests will feel slow)
+   *   > 1000 ms   very bad (the connection may be about to drop)
+   *   null        no connection
+   *
+   * Each call makes a real network round trip, so poll it every few seconds
+   * at most, not in a tight loop. A single sample can spike; average a few
+   * before showing a "bad connection" warning.
+   */
+  async rtt(): Promise<number | null> {
+    const conn = this.conn
+    if (!conn || !this.readyResolved) return null
+    try { return await conn.rtt() } catch { return null }
+  }
+
   private async doReconnectIfNeeded(): Promise<void> {
     if (this.connecting || !this.config.servers) return;
 
@@ -387,12 +489,14 @@ export const connectMessagingService = (config: ConnectionConfig, options?: Opti
         servers: config.servers,
         user: config.credentials.username,
         pass: config.credentials.password,
+        headers: config.headers,
       }, options);
 
     case 'jwt':
       return messagingService.connect({
         servers: config.servers,
         authenticator: jwtAuthenticator(config.credentials.jwt),
+        headers: config.headers,
       }, options);
 
     default: {
@@ -407,8 +511,11 @@ export const request = <R extends StandardResponse = StandardResponse>(
   opt?: RequestOptions
 ) => messagingService.request<R>(channel, msg, opt);
 
-export const publish = (channel: string, msg: Message) =>
-  messagingService.publish(channel, msg);
+export const publish = (channel: string, msg: Message, opt?: PublishOptions) =>
+  messagingService.publish(channel, msg, opt);
+
+export const setHeaders = (headers: HeadersInput | undefined) =>
+  messagingService.setHeaders(headers);
 
 export const subscribeWithMsgHandler = (
   channel: string,
@@ -418,3 +525,7 @@ export const subscribeWithMsgHandler = (
 export const unsubscribe = (
   channel: string,
 ) => messagingService.unsubscribe(channel);
+
+export const getConnectionStatus = () => messagingService.getStatus()
+
+export const getRtt = () => messagingService.rtt()

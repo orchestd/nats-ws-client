@@ -22,7 +22,7 @@
     "prepublishOnly": "npm run build",
     "prepare": "npm run build",
     "prepack": "yarn build",
-    "test": "vitest run messaging.test.ts"
+    "test": "vitest run messaging.test.ts headers.test.ts"
   },
   "keywords": [
     "nats",
