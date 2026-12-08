@@ -77,6 +77,7 @@ export interface PublishOptions {
 export interface StandardResponse<T = unknown> {
   success: boolean;
   data?: T;
+  message?: string; // some services use message instead of error
   error?: string;
   [key: string]: unknown;
 }
@@ -529,3 +530,12 @@ export const unsubscribe = (
 export const getConnectionStatus = () => messagingService.getStatus()
 
 export const getRtt = () => messagingService.rtt()
+
+export class RequestError<T extends StandardResponse = StandardResponse> extends Error {
+    constructor(public channel: string, public response: T) {
+      console.error('RequestError', response, response.message)
+    super(response.error ?? response.message ?? `[NATS] request to ${channel} failed`)
+    this.name = 'RequestError'
+  }
+  get code() { return this.response.code as string | undefined }
+}
