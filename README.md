@@ -39,8 +39,9 @@ await connectMessagingService({
 });
 
 // 2. Request / reply
+// Error replies resolve too, so check the outcome (or use a wrapper, see "Error replies")
 const res = await request('users.get', { action: 'getUser', data: { id: 42 } });
-if (res.success) console.log(res.data);
+if (res.success === true) console.log(res.data);
 
 // 3. Fire-and-forget publish
 await publish('events.audit', { action: 'login', data: { userId: 42 } });
@@ -162,12 +163,16 @@ Replies to `request` are expected to be JSON in the `StandardResponse` shape:
 
 ```ts
 interface StandardResponse<T = unknown> {
-  success: boolean;
+  success?: boolean;
+  status?: 'success' | 'error' | 'invalid'; // some services use `status` instead of `success`
   data?: T;
+  message?: string;                          // some services use `message` instead of `error`
   error?: string;
   [key: string]: unknown;
 }
 ```
+
+Services report the outcome in different ways (`success`, or `status`), so every field is optional. See [Error replies](#error-replies) for how to tell success from failure.
 
 You can narrow the response type with a generic:
 
@@ -217,6 +222,63 @@ await request('users.get', { action: 'getUser', data: { id } }, {
 });
 ```
 
+If the header is missing or invalid, the backend middleware replies with an error. That reply **resolves** the request, it doesn't reject it. See the next section.
+
+## Error replies
+
+`request` rejects only when **no reply** comes back:
+
+| Rejects with                    | When                                                       |
+| ------------------------------- | ---------------------------------------------------------- |
+| `[NATS] not connected`          | No connection arrived within `timeout`.                    |
+| nats.js timeout error           | Connected, but no reply within `timeout`.                  |
+| nats.js no-responders error     | Nobody is subscribed to the channel.                       |
+| nats.js error                   | Invalid header name, connection closed mid-request, etc.  |
+| the header function's own error | The default-headers function threw.                        |
+
+If the backend **replies with an error**, the promise **resolves** with that reply. To nats.js, any reply is a successful round trip. That includes replies from backend middleware, such as a missing `Handshake` header, which look like this and have no `success` or `status` field:
+
+```json
+{ "error": "missing header ..." }
+```
+
+So `request` never throws `RequestError` itself. Turn error replies into rejections in **one app-level wrapper**, so `.then` only sees real successes and `.catch` sees every failure:
+
+```ts
+import { messagingService, RequestError, type StandardResponse } from 'nats-ws-client';
+
+// A reply counts as a success only if it says so explicitly.
+// That also catches middleware errors, which have neither field.
+const isSuccess = (r: StandardResponse) => r.success === true || r.status === 'success';
+
+export async function call<T extends StandardResponse = StandardResponse>(
+  channel: string, action: string, data: unknown, timeout?: number,
+): Promise<T> {
+  const res = await messagingService.request<T>(channel, { action, data }, { timeout });
+  if (!isSuccess(res)) throw new RequestError(channel, res);
+  return res;
+}
+```
+
+```ts
+call('users.get', 'getUser', { id })
+  .then(res => handler(res))                 // only real successes
+  .catch(e => {
+    if (e instanceof RequestError) {
+      // the backend replied with an error: e.message, e.response, e.code
+      if (e.message.includes('Handshake')) { /* re-handshake / redirect to login */ }
+    } else {
+      // no reply: not connected, timeout, no responders
+    }
+  });
+```
+
+- Pass the **response** (`res`) to `RequestError`, not the request. Its message comes from `response.error`, then `response.message`.
+- With `isSuccess` as above, **every handler must set `success: true` or `status: 'success'`** on success. A reply with neither is treated as a failure.
+- Matching on the message text (`'Handshake'`) breaks if the backend rewords it. If the backend adds a `code` field to error replies, match on `e.code` instead.
+- If you also check the handshake on the client before sending, throw after the check fails; don't send the request anyway.
+- Don't wrap `request` in `new Promise(...)`; `async`/`await` and `throw` are enough.
+
 ## API
 
 ### `connectMessagingService(config, options?)`
@@ -233,6 +295,7 @@ Sends a request and waits for one reply. Returns `Promise<R>`.
 
 - `opt.timeout` (ms) defaults to `timeoutMs` (10 s).
 - `opt.headers` (`HeaderValues`) is merged over the default headers.
+- Resolves with **any** reply, including error replies from the backend. It rejects only when no reply comes back. See [Error replies](#error-replies).
 - If there is no connection yet, or nats.js is reconnecting, the call waits for it. If no connection arrives within `timeout`, it rejects with `[NATS] not connected`.
 - The same `timeout` then applies to the request itself. In the worst case a call can take about twice `timeout`.
 
@@ -243,6 +306,53 @@ Publishes a message with no reply. Waits for the connection up to `timeoutMs`, t
 ### `setHeaders(headers)`
 
 Replaces the default headers (`HeadersInput`, or `undefined` to clear). Applies to every message sent afterwards, including calls already waiting for the connection, and is kept across `reconnect()`. Same as `messagingService.setHeaders`.
+
+### `RequestError`
+
+An `Error` subclass for a reply that reports failure. The library exports it but **does not throw it**; your request wrapper does (see [Error replies](#error-replies)).
+
+```ts
+new RequestError(channel, response)
+```
+
+| Member     | Description                                                                                  |
+| ---------- | -------------------------------------------------------------------------------------------- |
+| `message`  | `response.error`, else `response.message`, else `[NATS] request to <channel> failed`.        |
+| `channel`  | The channel the request went to.                                                             |
+| `response` | The full reply.                                                                              |
+| `code`     | `response.code` if the backend sends one, else `undefined`.                                  |
+| `name`     | `'RequestError'`.                                                                            |
+
+### `getConnectionStatus()`
+
+Returns a snapshot of the connection (`ConnectionStatus`), synchronously:
+
+```ts
+interface ConnectionStatus {
+  state: 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'draining' | 'closed';
+  server: string | null;     // current server URL
+  stats: Stats | null;       // inBytes / outBytes / inMsgs / outMsgs
+  info: ServerInfo | null;   // server_id, version, max_payload, …
+}
+```
+
+`reconnecting` means nats.js lost the socket and is retrying; calls made now wait for it. Same as `messagingService.getStatus()`.
+
+### `getRtt()`
+
+Measures the round trip to the server: sends a PING and times the PONG. Resolves to milliseconds, or `null` if there is no usable connection (not connected, reconnecting, or the ping failed). Never rejects. Same as `messagingService.rtt()`.
+
+Rough guide for a browser over WebSockets:
+
+| RTT          | Meaning                                         |
+| ------------ | ----------------------------------------------- |
+| < 100 ms     | Good                                            |
+| 100–300 ms   | OK (cross-region or mobile)                     |
+| 300–1000 ms  | Bad (requests will feel slow)                   |
+| > 1000 ms    | Very bad (the connection may be about to drop)  |
+| `null`       | No connection                                   |
+
+Each call is a real network round trip, so poll every few seconds at most, and average a few samples before warning the user.
 
 ### `subscribeWithMsgHandler(channel, handler)`
 
@@ -329,7 +439,9 @@ Calls made while it recovers wait for the new connection, and subscriptions come
 
 ## Exported types
 
-`MessagingConfig`, `ConnectionConfig`, `UserPassConnectionConfig`, `JwtConnectionConfig`, `BaseConnectionConfig`, `Options`, `RequestOptions`, `PublishOptions`, `HeaderValues`, `HeadersInput`, `StandardResponse`, `Message`, `ActionHandler`.
+`MessagingConfig`, `ConnectionConfig`, `UserPassConnectionConfig`, `JwtConnectionConfig`, `BaseConnectionConfig`, `Options`, `RequestOptions`, `PublishOptions`, `HeaderValues`, `HeadersInput`, `StandardResponse`, `Message`, `ActionHandler`, `ConnectionState`, `ConnectionStatus`.
+
+Exported class: `RequestError`.
 
 ## Development
 

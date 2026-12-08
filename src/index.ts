@@ -75,7 +75,8 @@ export interface PublishOptions {
 }
 
 export interface StandardResponse<T = unknown> {
-  success: boolean;
+  success?: boolean;
+  status?: 'success' | 'error' | 'invalid'; // sometimes we use success bool and sometimes status
   data?: T;
   message?: string; // some services use message instead of error
   error?: string;
@@ -219,7 +220,9 @@ class MessagingService {
   async publish(channel: string, msg: Message, opt?: PublishOptions): Promise<void> {
     const conn = await this.getConn(this.defaultTimeout)
     const headers = this.buildHeaders(opt?.headers)
-    conn.publish(channel, JSON.stringify(msg), headers ? { headers } : undefined);
+    const data = JSON.stringify(msg)
+    if (headers) conn.publish(channel, data, { headers })
+    else conn.publish(channel, data)
   }
 
   /**
@@ -533,7 +536,6 @@ export const getRtt = () => messagingService.rtt()
 
 export class RequestError<T extends StandardResponse = StandardResponse> extends Error {
     constructor(public channel: string, public response: T) {
-      console.error('RequestError', response, response.message)
     super(response.error ?? response.message ?? `[NATS] request to ${channel} failed`)
     this.name = 'RequestError'
   }
