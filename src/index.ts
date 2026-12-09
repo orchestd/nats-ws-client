@@ -100,6 +100,8 @@ export interface ConnectionStatus {
 
 export type ActionHandler<T = unknown> = (channel: string, data: T) => void;
 
+const DEFAULT_TIMEOUT = 10000;
+
 class MessagingService {
   private connectId = 0
   private conn: NatsConnection | null = null;
@@ -112,8 +114,6 @@ class MessagingService {
 
   private connectionOptions: Options = {} as Options
   private config: MessagingConfig = {} as MessagingConfig
-  private defaultTimeout = 10000;
-  private defaultHeaders: HeadersInput | undefined = undefined;
 
   private subscriptions: Map<string, Promise<Subscription>> = new Map();
   private handlers = new Map<string, MsgCallback<Msg>>()
@@ -155,16 +155,14 @@ class MessagingService {
       user,
       pass,
       authenticator,
-      timeoutMs = this.defaultTimeout,
       maxReconnectAttempts = -1,
       reconnectTimeWaitMs = 2000,
       pingIntervalMs = 2000,
     } = config;
 
-    this.config = config
-    if (config.headers !== undefined) this.defaultHeaders = config.headers
+    // keep headers set by setHeaders() before connect() if this config has none
+    this.config = { ...config, headers: config.headers !== undefined ? config.headers : this.config.headers }
     this.connectionOptions = connectionOptions ?? {} as Options
-    this.defaultTimeout = timeoutMs;
 
     const options: ConnectionOptions = {
       servers,
@@ -194,6 +192,10 @@ class MessagingService {
       .finally(() => { if (id === this.connectId) this.connecting = null })
 
     return this.connecting
+  }
+
+  private get defaultTimeout(): number {
+    return this.config.timeoutMs ?? DEFAULT_TIMEOUT
   }
 
   private async getConn(timeout: number): Promise<NatsConnection> {
@@ -231,15 +233,14 @@ class MessagingService {
    * waiting for the connection. Pass `undefined` to clear them.
    */
   setHeaders(headers: HeadersInput | undefined): void {
-    this.defaultHeaders = headers
-    // keep the stored config in sync, so reconnect() doesn't restore old headers
     this.config = { ...this.config, headers }
   }
 
   // Built at send time (after the connection is ready), so a function input
   // and setHeaders() always see the latest values.
   private buildHeaders(perCall?: HeaderValues): MsgHdrs | undefined {
-    const defaults = typeof this.defaultHeaders === 'function' ? this.defaultHeaders() : this.defaultHeaders
+    const input = this.config.headers
+    const defaults = typeof input === 'function' ? input() : input
     const merged: HeaderValues = { ...defaults, ...perCall }
     let hdrs: MsgHdrs | undefined
     for (const [key, value] of Object.entries(merged)) {
@@ -535,7 +536,7 @@ export const getConnectionStatus = () => messagingService.getStatus()
 export const getRtt = () => messagingService.rtt()
 
 export class RequestError<T extends StandardResponse = StandardResponse> extends Error {
-    constructor(public channel: string, public response: T) {
+  constructor(public channel: string, public response: T) {
     super(response.error ?? response.message ?? `[NATS] request to ${channel} failed`)
     this.name = 'RequestError'
   }
