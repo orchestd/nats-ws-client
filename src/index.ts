@@ -102,40 +102,102 @@ export type ActionHandler<T = unknown> = (channel: string, data: T) => void;
 
 const DEFAULT_TIMEOUT = 10000;
 
+/**
+ * One shared NATS connection over WebSockets, plus the subscriptions the app wants.
+ *
+ * HOW IT FITS TOGETHER
+ *
+ * Connection
+ *   `ready` is a promise of a usable connection. request/publish/subscribe wait
+ *   on it, so the app can call them before connect() finishes or while nats.js is
+ *   reconnecting. When the connection goes away, reset() swaps in a new pending
+ *   `ready` (never one that callers are still waiting on).
+ *
+ * Subscriptions
+ *   nats.js remembers subscriptions only inside one live connection object, and
+ *   gives no public way to look them up. A new connection (after a close,
+ *   reconnect() or reconnectIfNeeded()) starts with none. So we keep our own
+ *   records, per channel:
+ *
+ *   handlers       channel → message callback.
+ *                  "The app wants this channel." Outlives any single connection
+ *                  and is used to subscribe again on the next one.
+ *                  Removed only by unsubscribe() and disconnect().
+ *
+ *   subscriptions  channel → promise of the NATS Subscription.
+ *                  "This channel is subscribed on the current connection, or will
+ *                  be as soon as one is ready." Gives one subscription per channel,
+ *                  and holds the Subscription that unsubscribe() drains.
+ *                  Cleared whenever the connection dies; handlers then
+ *                  re-registers the channels.
+ *
+ *   A subscription promise can wait a long time for `ready`. While it waits, its
+ *   channel can be unsubscribed, or re-registered with a new promise. So when the
+ *   connection finally arrives, each promise first checks that it is still the
+ *   channel's current one before calling NATS (see subscribeInner).
+ */
 class MessagingService {
-  private connectId = 0
+  // ── Connection ──────────────────────────────────────────────────────────
+
+  /** The current connection, or null when there is none. */
   private conn: NatsConnection | null = null;
 
+  /** The wsconnect() in progress, so concurrent connect() calls share one socket. */
   private connecting: Promise<NatsConnection | null> | null = null;
+
+  /**
+   * Increased by every connect() and disconnect(). When a wsconnect() finishes,
+   * a changed id means disconnect() ran in the meantime: that connection is
+   * unwanted, so it is closed and dropped.
+   */
+  private connectId = 0
+
+  /** Resolves with the connection once it is usable. Everything that needs the connection waits on this. */
   private ready!: Promise<NatsConnection>;
+  /** Resolves `ready`. */
   private resolveReady!: (conn: NatsConnection) => void;
+  /** Whether `ready` has resolved (a promise's state can't be read directly). False while connecting or while nats.js reconnects. */
   private readyResolved = false
+
+  /** The reconnectIfNeeded() run in progress, so concurrent calls share it. */
   private recovering: Promise<void> | null = null
 
+  /** The last connect() arguments, reused by reconnect() and reconnectIfNeeded(). Also holds the default headers and timeout. */
   private connectionOptions: Options = {} as Options
   private config: MessagingConfig = {} as MessagingConfig
 
+  // ── Subscriptions (see the class comment) ───────────────────────────────
+
+  /** channel → NATS Subscription (live, or waiting for a connection). One per channel. */
   private subscriptions: Map<string, Promise<Subscription>> = new Map();
+
+  /** channel → message callback. The channels the app wants; used to subscribe again on a new connection. */
   private handlers = new Map<string, MsgCallback<Msg>>()
+
+  /**
+   * Subscription promises that unsubscribe() removed while they were still
+   * waiting for a connection. Lets subscribeInner tell "removed" apart from
+   * "replaced by a newer promise for the same channel". A WeakSet, so entries
+   * are freed together with their promises.
+   */
   private cancelled = new WeakSet<Promise<Subscription>>()
 
   constructor() {
     this.reset()
   }
 
+  /**
+   * Makes `ready` a pending promise again, after the connection went away.
+   * If `ready` is already pending, it is kept as is: callers may be waiting on
+   * it, and replacing it would leave them waiting forever.
+   */
   private reset() {
     const isPending = this.ready !== undefined && !this.readyResolved
 
-    if (isPending) {
-      // Nobody has received a connection from this promise yet,
-      // and callers may be waiting on it. Replacing it would
-      // strand them, so keep it.
-      return
-    }
+    if (isPending) return
 
-    // Either this is the first call (from the constructor), or the old
-    // promise already handed out a connection that's now gone.
-    // Create a new pending promise.
+    // First call (from the constructor), or the old promise already handed
+    // out a connection that's now gone. Create a new pending promise.
     this.readyResolved = false
     this.ready = new Promise(resolve => {
       // Wrap `resolve` so we record that it happened.
@@ -147,6 +209,7 @@ class MessagingService {
   }
 
   async connect(config: MessagingConfig, connectionOptions?: Options): Promise<NatsConnection | null> {
+    // Already connected, or connecting: share that instead of opening another socket.
     if (this.conn) return Promise.resolve(this.conn)
     if (this.connecting) return this.connecting
 
@@ -160,7 +223,7 @@ class MessagingService {
       pingIntervalMs = 2000,
     } = config;
 
-    // keep headers set by setHeaders() before connect() if this config has none
+    // Keep headers set by setHeaders() before connect() if this config has none.
     this.config = { ...config, headers: config.headers !== undefined ? config.headers : this.config.headers }
     this.connectionOptions = connectionOptions ?? {} as Options
 
@@ -176,9 +239,9 @@ class MessagingService {
     };
 
     const id = ++this.connectId
-    this.connecting = wsconnect(options)
+    const attempt = wsconnect(options)
       .then(conn => {
-        // disconnect() was called while connecting
+        // disconnect() ran while we were connecting: nobody wants this connection.
         if (id !== this.connectId) {
           conn.close()
           return null
@@ -186,18 +249,27 @@ class MessagingService {
         this.conn = conn
         this.monitorStatus(conn, this.connectionOptions)
         conn.closed().then(() => this.onClosed(conn))
+        // Releases everything waiting on `ready`: queued requests/publishes
+        // and pending subscriptions.
         this.resolveReady(conn)
         return conn
       })
-      .finally(() => { if (id === this.connectId) this.connecting = null })
+    this.connecting = attempt
 
-    return this.connecting
+    const attemptEnded = () => {
+      if (this.connecting === attempt) this.connecting = null
+    }
+
+    // the new promise always resolves
+    attempt.then(attemptEnded, attemptEnded)
+    return attempt
   }
 
   private get defaultTimeout(): number {
     return this.config.timeoutMs ?? DEFAULT_TIMEOUT
   }
 
+  /** Waits for a usable connection, up to `timeout` ms. */
   private async getConn(timeout: number): Promise<NatsConnection> {
     let t
     const timer = new Promise<never>((_, reject) => {
@@ -253,6 +325,7 @@ class MessagingService {
     return hdrs
   }
 
+  /** Public subscribe: wraps the app's handler so it gets decoded messages and can't break the subscription. */
   subscribe(
     channel: string,
     msgHandler: (channel: string, data: Message) => void
@@ -271,26 +344,68 @@ class MessagingService {
     })
   }
 
+  /**
+   * Makes sure `channel` is subscribed, now or as soon as a connection is
+   * ready, and returns the promise of its NATS Subscription.
+   *
+   * One subscription per channel: if the channel already has one (live or
+   * waiting), that one is returned and `callback` is ignored.
+   *
+   * Called by subscribe(), and by onClosed()/reconnect() to put the app's
+   * channels back on a new connection.
+   */
   private subscribeInner(channel: string, callback: MsgCallback<Msg>): Promise<Subscription> {
+    // 1. Already subscribed, or waiting to be: reuse it.
     const existingSub = this.subscriptions.get(channel)
     if (existingSub) return Promise.resolve(existingSub)
 
+    // 2. Remember the callback, so the channel can be subscribed again on a
+    //    future connection.
     this.handlers.set(channel, callback)
+
+    // 3. Wait for a connection, then subscribe.
     const subPromise: Promise<Subscription> = this.ready.then(conn => {
+      // The wait can be long. Meanwhile this channel's entry in
+      // `subscriptions` may have changed. Subscribing anyway would create a
+      // NATS subscription that nothing tracks: a duplicate, or one nobody can
+      // unsubscribe. So first check this promise is still the current one.
       const current = this.subscriptions.get(channel)
+
       if (current !== subPromise) {
-        // replaced by a newer subscription to this channel: the channel
-        // is still subscribed, so resolve with that one
+        // Not current anymore. Two possible reasons:
+        //
+        //  Replaced: reconnect() or onClosed() registered a new promise for
+        //    this channel. The channel is still wanted, so hand the caller
+        //    that one: they still end up with a live subscription.
+        //
+        //  Removed: unsubscribe() or disconnect() dropped it. The caller's
+        //    subscription is gone, so reject. If someone subscribed to the
+        //    channel again afterwards, `current` exists and this looks like
+        //    "replaced"; the `cancelled` mark set by unsubscribe() is what
+        //    tells the two apart.
         const wasCancelled = this.cancelled.delete(subPromise)
         if (current && !wasCancelled) return current
-        // removed by disconnect()/unsubscribe(): really not subscribed
         throw new Error(`[NATS] subscription to ${channel} was cancelled`)
       }
+
+      // Still current: create the real NATS subscription.
       return conn.subscribe(channel, { callback })
     })
 
+    // 4. Register it as the channel's current subscription. The callback in
+    //    step 3 always runs later (asynchronously), so this entry exists by
+    //    the time it compares against it.
     this.subscriptions.set(channel, subPromise)
 
+    // 5. If it fails while still current (conn.subscribe() threw: invalid
+    //    subject, connection closed...), forget the channel. Otherwise every
+    //    later subscribe() would get this same rejected promise back from
+    //    step 1, and onClosed()/reconnect() would keep retrying it.
+    //    Removed or replaced promises aren't current, so this skips them.
+    //
+    //    This handler also counts as "handling" the rejection: onClosed() and
+    //    reconnect() ignore the promise they get back, and without a handler
+    //    a rejection would be reported as unhandled.
     subPromise.catch(() => {
       if (this.subscriptions.get(channel) === subPromise) {
         this.subscriptions.delete(channel)
@@ -301,14 +416,22 @@ class MessagingService {
     return subPromise
   }
 
+  /**
+   * Stops the subscription to `channel` and forgets it, so it isn't
+   * subscribed again on a future connection.
+   */
   async unsubscribe(channel: string) {
     const p = this.subscriptions.get(channel)
+    // If p is still waiting for a connection, the mark makes it reject
+    // instead of subscribing (see subscribeInner, step 3).
     if (p) this.cancelled.add(p)
     this.subscriptions.delete(channel)
     this.handlers.delete(channel)
 
     if (p) {
       try {
+        // Waits for the subscription to exist (so, for a connection), then
+        // drains it: lets messages already received be handled, then stops.
         const sub = await p
         await sub.drain()
       } catch (err) {
@@ -317,29 +440,44 @@ class MessagingService {
     }
   }
 
+  /**
+   * The connection closed for good (nats.js gave up, or the server closed it).
+   * Its subscriptions are gone with it. Register the app's channels again, so
+   * they are subscribed as soon as the next connect() succeeds.
+   */
   private onClosed(conn: NatsConnection) {
-    if (this.conn !== conn) return // intentional disconnect() or stale connection
+    // Not the current connection: disconnect() already cleaned up, or it's an
+    // old connection that was replaced.
+    if (this.conn !== conn) return
     this.conn = null
     this.reset()
-    // subscriptions died with the connection; re-register them so they
-    // come back automatically on the next successful connect()
     this.subscriptions.clear()
     for (const [channel, cb] of this.handlers) this.subscribeInner(channel, cb)
   }
 
+  /**
+   * Closes the connection on purpose and forgets all subscriptions.
+   * Calls waiting for a connection keep waiting (until their timeout) and
+   * go out if connect() is called again in time.
+   */
   async disconnect(): Promise<void> {
+    // Makes a wsconnect() in progress drop its connection when it finishes.
     this.connectId++
     this.connecting = null
     const conn = this.conn
     this.conn = null
 
     this.reset()
+    // Subscriptions still waiting for a connection see they are no longer
+    // current and reject (see subscribeInner, step 3).
     this.subscriptions.clear()
     this.handlers.clear()
 
+    // Already draining or closed, for example while nats.js is reconnecting
+    // or has given up: nothing to do.
     if (conn && !(conn.isDraining() || conn.isClosed())) {
-      // case of disconnect while NATS trying to reconnect
       try {
+        // A drain can hang while the socket is down, so give up after 3 s.
         await Promise.race([
           conn.drain(),
           new Promise(resolve => setTimeout(resolve, 3000)),
@@ -351,6 +489,11 @@ class MessagingService {
     }
   }
 
+  /**
+   * Replaces the connection with a new one, keeping the app's subscriptions:
+   * disconnect() forgets them, so they are saved first and registered again
+   * before connecting.
+   */
   async reconnect(): Promise<void> {
     if (this.conn && this.conn.isDraining()) return;
     const handlers = [...this.handlers]
@@ -359,6 +502,10 @@ class MessagingService {
     await this.connect(this.config, this.connectionOptions)
   }
 
+  /**
+   * Checks that the connection really works, and fixes it if not. Meant for
+   * when the app comes back from the background. Concurrent calls share one run.
+   */
   reconnectIfNeeded(): Promise<void> {
     if (!this.recovering) {
       this.recovering = this.doReconnectIfNeeded().finally(() => { this.recovering = null })
@@ -405,26 +552,28 @@ class MessagingService {
   }
 
   private async doReconnectIfNeeded(): Promise<void> {
+    // Connecting already, or never configured: nothing to fix.
     if (this.connecting || !this.config.servers) return;
 
-    // fully closed (or never connected)
+    // No connection: it closed for good (or was never made). Connect again;
+    // onClosed() already registered the subscriptions to restore.
     if (!this.conn) {
       await this.connect(this.config, this.connectionOptions)
       return
     }
 
-    // connection exists, but is it actually working?
+    // A connection exists, but is it actually working?
     if (!(await this.isAlive(this.conn))) {
       await this.reconnect()
     }
   }
 
   private async isAlive(conn: NatsConnection, timeout = 2000): Promise<boolean> {
-    // between a 'disconnect' and a 'reconnect' event: nats.js is still retrying
+    // Between a 'disconnect' and a 'reconnect' event: nats.js is still retrying.
     if (!this.readyResolved) return false
 
-    // looks connected, but the socket may have died silently while we were
-    // in the background: send a ping and wait for the reply
+    // Looks connected, but the socket may have died silently while the app
+    // was in the background: send a ping and wait for the reply.
     let t: ReturnType<typeof setTimeout> | undefined
     try {
       await Promise.race([
@@ -439,16 +588,23 @@ class MessagingService {
     }
   }
 
+  /**
+   * Follows the connection's status events: keeps `ready` in step with
+   * nats.js's own disconnects/reconnects, and calls the app's callbacks.
+   */
   private async monitorStatus(conn: NatsConnection, eventHandlers: Options): Promise<void> {
     if (conn) {
       try {
         for await (const s of conn.status()) {
-          if (s.type !== 'close' && conn !== this.conn) continue;
+          // Ignore events from an old connection that was replaced.
+          if (conn !== this.conn) continue;
           switch (s.type) {
             case "close":
               eventHandlers.onClose?.(s)
               break
             case "disconnect":
+              // Socket lost; nats.js starts retrying. New calls wait on a
+              // pending `ready` until it reconnects.
               this.reset()
               eventHandlers.onDisconnect?.(s)
               break
@@ -462,6 +618,8 @@ class MessagingService {
               eventHandlers.onStaleConnection?.(s)
               break
             case "reconnect":
+              // nats.js reconnected the same connection object (and kept its
+              // subscriptions): release the waiting calls.
               this.resolveReady(conn)
               eventHandlers.onReconnect?.(s)
               break
