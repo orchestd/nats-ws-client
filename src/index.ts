@@ -100,7 +100,33 @@ export interface ConnectionStatus {
 
 export type ActionHandler<T = unknown> = (channel: string, data: T) => void;
 
+/**
+ * Where the library's log messages go. Console-style signatures, so `console`
+ * itself fits: `setLogger(console)`. Every level is optional; a missing level
+ * is skipped. Messages have no prefix: add one in your logger if you want it.
+ *
+ *   error  something failed (a handler threw, a drain failed, ...)
+ *   warn   something unexpected the library handled (drain timed out, health
+ *          check failed and a reconnect was forced)
+ *   info   connection lifecycle (connected, socket lost, reconnected, closed, ...)
+ *   debug  every status event, subscribe/unsubscribe per channel
+ */
+export interface Logger {
+  error?: (message: string, ...args: unknown[]) => void;
+  warn?: (message: string, ...args: unknown[]) => void;
+  info?: (message: string, ...args: unknown[]) => void;
+  debug?: (message: string, ...args: unknown[]) => void;
+}
+
+/** Used until setLogger() is called: errors only, to console.error, as before loggers existed. */
+const defaultLogger: Logger = {
+  error: (message, ...args) => console.error('[NATS]', message, ...args),
+}
+
 const DEFAULT_TIMEOUT = 10000;
+
+/** How long disconnect() lets a drain run before closing the connection anyway. */
+const DRAIN_TIMEOUT_MS = 3000;
 
 /**
  * One shared NATS connection over WebSockets, plus the subscriptions the app wants.
@@ -165,6 +191,9 @@ class MessagingService {
   /** The last connect() arguments, reused by reconnect() and reconnectIfNeeded(). Also holds the default headers and timeout. */
   private connectionOptions: Options = {} as Options
   private config: MessagingConfig = {} as MessagingConfig
+
+  /** Where log messages go. See setLogger(). */
+  private logger: Logger = defaultLogger
 
   // ── Subscriptions (see the class comment) ───────────────────────────────
 
@@ -247,6 +276,7 @@ class MessagingService {
           return null
         }
         this.conn = conn
+        this.log('info', () => `Connected to ${conn.getServer()}`)
         this.monitorStatus(conn, this.connectionOptions)
         conn.closed().then(() => this.onClosed(conn))
         // Releases everything waiting on `ready`: queued requests/publishes
@@ -308,6 +338,30 @@ class MessagingService {
     this.config = { ...this.config, headers }
   }
 
+  /**
+   * Sets where log messages go. Can be called at any time, before or after
+   * connect(). Pass `undefined` to go back to the default (errors only, to
+   * console.error), or `{}` to log nothing.
+   */
+  setLogger(logger: Logger | undefined): void {
+    this.logger = logger ?? defaultLogger
+  }
+
+  // All logging goes through here, and a log line must never break the
+  // library: errors from the logger are swallowed (it is called from the
+  // status loop and from message callbacks). A message that has to read
+  // something to be built can be passed as a function; it is built in here,
+  // so a failure while building it is swallowed too.
+  private log(level: keyof Logger, message: string | (() => string), ...args: unknown[]): void {
+    try {
+      const write = this.logger[level]
+      if (!write) return
+      write.call(this.logger, typeof message === 'function' ? message() : message, ...args)
+    } catch {
+      // ignore: logging is best effort
+    }
+  }
+
   // Built at send time (after the connection is ready), so a function input
   // and setHeaders() always see the latest values.
   private buildHeaders(perCall?: HeaderValues): MsgHdrs | undefined {
@@ -340,14 +394,15 @@ class MessagingService {
   ): Promise<Subscription> {
     return this.subscribeInner(channel, (err: Error | null, msg: Msg) => {
       if (err) {
-        console.error(`[NATS] Subscription error on channel ${channel}:`, err);
+        this.log('error', `Subscription error on ${channel}`, err)
         return;
       }
       try {
         const data = msg.json<Message>();
         msgHandler(channel, data);
       } catch (e) {
-        console.error(`[NATS] Failed to decode/handle message on ${channel}, msg: ${msg}`, e);
+        // no payload in the log: it may hold private data
+        this.log('error', `Failed to decode or handle a message on ${channel}`, e)
       }
     })
   }
@@ -397,7 +452,9 @@ class MessagingService {
       }
 
       // Still current: create the real NATS subscription.
-      return conn.subscribe(channel, { callback })
+      const sub = conn.subscribe(channel, { callback })
+      this.log('debug', `Subscribed to ${channel}`)
+      return sub
     })
 
     // 4. Register it as the channel's current subscription. The callback in
@@ -452,8 +509,9 @@ class MessagingService {
 
       // Live: drain it (lets messages already received be handled, then stops).
       await sub.drain()
+      this.log('debug', `Unsubscribed from ${channel}`)
     } catch (err) {
-      console.error(`[NATS] Error draining ${channel}:`, err);
+      this.log('error', `Error draining ${channel}`, err)
     }
   }
 
@@ -478,6 +536,7 @@ class MessagingService {
    * go out if connect() is called again in time.
    */
   async disconnect(): Promise<void> {
+    this.log('info', 'Disconnecting')
     // Makes a wsconnect() in progress drop its connection when it finishes.
     this.connectId++
     this.connecting = null
@@ -493,14 +552,18 @@ class MessagingService {
     // Already draining or closed, for example while nats.js is reconnecting
     // or has given up: nothing to do.
     if (conn && !(conn.isDraining() || conn.isClosed())) {
+      let t: ReturnType<typeof setTimeout> | undefined
       try {
-        // A drain can hang while the socket is down, so give up after 3 s.
-        await Promise.race([
-          conn.drain(),
-          new Promise(resolve => setTimeout(resolve, 3000)),
+        // A drain can hang while the socket is down, so give up after a while.
+        const timedOut = await Promise.race([
+          conn.drain().then(() => false),
+          new Promise<boolean>(resolve => { t = setTimeout(() => resolve(true), DRAIN_TIMEOUT_MS) }),
         ])
+        if (timedOut) this.log('warn', `Drain did not finish within ${DRAIN_TIMEOUT_MS} ms, closing the connection`)
       } catch (e) {
-        console.error('[NATS] drain error', e)
+        this.log('error', 'Drain error', e)
+      } finally {
+        clearTimeout(t)
       }
       if (!conn.isClosed()) await conn.close().catch(() => {})
     }
@@ -512,6 +575,7 @@ class MessagingService {
    * before connecting.
    */
   async reconnect(): Promise<void> {
+    this.log('info', 'Replacing the connection (forced reconnect)')
     const handlers = [...this.handlers]
     await this.disconnect()
     for (const [channel, cb] of handlers) this.subscribeInner(channel, cb);
@@ -580,6 +644,7 @@ class MessagingService {
 
     // A connection exists, but is it actually working?
     if (!(await this.isAlive(this.conn))) {
+      this.log('warn', 'Health check failed (no reply to ping, or nats.js still reconnecting), forcing a reconnect')
       await this.reconnect()
     }
   }
@@ -612,15 +677,24 @@ class MessagingService {
     if (conn) {
       try {
         for await (const s of conn.status()) {
-          // Ignore events from an old connection that was replaced.
-          if (conn !== this.conn) continue;
+          // Ignore events from an old connection that was replaced, except
+          // 'close': by the time it arrives, this.conn is usually already null
+          // (disconnect() clears it first, onClosed() may run first), and the
+          // app should still hear about it.
+          if (s.type !== 'close' && conn !== this.conn) continue;
+
+          // pings and updates are too frequent even for debug
+          if (s.type !== 'ping' && s.type !== 'update') this.log('debug', `Status event: ${s.type}`, s)
+
           switch (s.type) {
             case "close":
+              this.log('info', 'Connection closed')
               eventHandlers.onClose?.(s)
               break
             case "disconnect":
               // Socket lost; nats.js starts retrying. New calls wait on a
               // pending `ready` until it reconnects.
+              this.log('info', 'Socket lost, nats.js is reconnecting')
               this.reset()
               eventHandlers.onDisconnect?.(s)
               break
@@ -636,23 +710,21 @@ class MessagingService {
             case "reconnect":
               // nats.js reconnected the same connection object (and kept its
               // subscriptions): release the waiting calls.
+              this.log('info', 'Reconnected')
               this.resolveReady(conn)
               eventHandlers.onReconnect?.(s)
               break
             case "reconnecting":
+              this.log('info', 'Trying to reconnect')
               eventHandlers.onReconnecting?.(s)
               break
             case "ping":
               eventHandlers.onPing?.(s)
               break
           }
-          if (s.type !== 'ping' && s.type !== 'update') {
-            // will log any event so keeping it as a comment for debugging
-            // console.log(new Date().toISOString(), `[NATS] Event:`, s);
-          }
         }
       } catch (err) {
-        console.error('[NATS] Status monitor error:', err);
+        this.log('error', 'Status monitor error', err)
       }
     }
   }
@@ -695,6 +767,9 @@ export const publish = (channel: string, msg: Message, opt?: PublishOptions) =>
 
 export const setHeaders = (headers: HeadersInput | undefined) =>
   messagingService.setHeaders(headers);
+
+export const setLogger = (logger: Logger | undefined) =>
+  messagingService.setLogger(logger);
 
 export const subscribeWithMsgHandler = (
   channel: string,

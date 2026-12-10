@@ -92,6 +92,7 @@ const h = vi.hoisted(() => {
       }
     }
 
+    getServer() { return 'ws://test:4222' }
     closed() { return this.closedPromise }
     isClosed() { return this.closedFlag }
     isDraining() { return this.drainingFlag && !this.closedFlag }
@@ -526,5 +527,193 @@ describe('fixes', () => {
     expect(h.wsconnect).toHaveBeenCalledTimes(2) // a new connection was opened
     await expect(m.request('svc.echo', MSG)).resolves.toMatchObject({ success: true })
     expect(h.state.conns[1].request).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('logger', () => {
+  const makeLogger = () => ({ error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() })
+  const throwingHandler = () => { throw new Error('boom') }
+
+  it('by default, errors go to console.error with a [NATS] prefix, and nothing else is logged', async () => {
+    const quiet = () => {}
+    const info = vi.spyOn(console, 'info').mockImplementation(quiet)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(quiet)
+    const debug = vi.spyOn(console, 'debug').mockImplementation(quiet)
+    const log = vi.spyOn(console, 'log').mockImplementation(quiet)
+
+    const conn = await connected()
+    await m.subscribeWithMsgHandler('x', throwingHandler)
+    conn.deliver('x', MSG)
+    conn.emit('disconnect')
+    conn.emit('reconnect')
+    await settle()
+
+    expect(errorSpy).toHaveBeenCalledWith('[NATS]', 'Failed to decode or handle a message on x', expect.any(Error))
+    for (const spy of [info, warn, debug, log]) {
+      expect(spy).not.toHaveBeenCalled()
+      spy.mockRestore()
+    }
+  })
+
+  it('a custom logger gets the errors instead of console.error, without a prefix', async () => {
+    const logger = makeLogger()
+    m.setLogger(logger)
+    const conn = await connected()
+    await m.subscribeWithMsgHandler('x', throwingHandler)
+    conn.deliver('x', MSG)
+
+    expect(logger.error).toHaveBeenCalledWith('Failed to decode or handle a message on x', expect.any(Error))
+    expect(errorSpy).not.toHaveBeenCalled()
+  })
+
+  it('logs the connection lifecycle at info (setLogger before connect is used)', async () => {
+    const logger = makeLogger()
+    m.setLogger(logger)
+    const conn = await connected()
+    expect(logger.info).toHaveBeenCalledWith('Connected to ws://test:4222')
+
+    conn.emit('disconnect')
+    conn.emit('reconnecting')
+    conn.emit('reconnect')
+    await settle()
+    expect(logger.info).toHaveBeenCalledWith('Socket lost, nats.js is reconnecting')
+    expect(logger.info).toHaveBeenCalledWith('Trying to reconnect')
+    expect(logger.info).toHaveBeenCalledWith('Reconnected')
+
+    await m.messagingService.disconnect()
+    await settle()
+    expect(logger.info).toHaveBeenCalledWith('Disconnecting')
+    expect(logger.info).toHaveBeenCalledWith('Connection closed')
+  })
+
+  it('logs status events and subscriptions at debug, but not pings', async () => {
+    const logger = makeLogger()
+    m.setLogger(logger)
+    const conn = await connected()
+
+    await m.subscribeWithMsgHandler('x', vi.fn())
+    expect(logger.debug).toHaveBeenCalledWith('Subscribed to x')
+
+    conn.emit('ping')
+    conn.emit('disconnect')
+    await settle()
+    expect(logger.debug).toHaveBeenCalledWith('Status event: disconnect', expect.anything())
+    expect(logger.debug).not.toHaveBeenCalledWith('Status event: ping', expect.anything())
+
+    conn.emit('reconnect')
+    await settle()
+    await m.unsubscribe('x')
+    expect(logger.debug).toHaveBeenCalledWith('Unsubscribed from x')
+  })
+
+  it('warns when a drain times out in disconnect()', async () => {
+    const logger = makeLogger()
+    m.setLogger(logger)
+    const conn = await connected()
+    conn.hangDrain = true
+
+    const p = m.messagingService.disconnect()
+    await vi.advanceTimersByTimeAsync(3000)
+    await p
+
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('Drain did not finish'))
+    expect(conn.isClosed()).toBe(true)
+  })
+
+  it('warns when the health check fails, and logs the forced reconnect', async () => {
+    const logger = makeLogger()
+    m.setLogger(logger)
+    const conn = await connected()
+    conn.hangFlush = true
+
+    const p = m.messagingService.reconnectIfNeeded()
+    await vi.advanceTimersByTimeAsync(2000)
+    await p
+
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('Health check failed'))
+    expect(logger.info).toHaveBeenCalledWith('Replacing the connection (forced reconnect)')
+  })
+
+  it('a logger that throws does not break subscriptions or the status loop', async () => {
+    const fail = () => { throw new Error('logger is broken') }
+    m.setLogger({ error: fail, warn: fail, info: fail, debug: fail })
+
+    const received: unknown[] = []
+    const handler = (_ch: string, msg: unknown) => {
+      received.push(msg)
+      if (received.length === 1) throw new Error('boom') // makes the library call logger.error
+    }
+    const conn = await connected()
+    await m.subscribeWithMsgHandler('x', handler)
+    conn.deliver('x', MSG)
+    conn.deliver('x', MSG)
+    expect(received).toHaveLength(2)
+
+    // info throws on these events; the status loop must keep going
+    conn.emit('disconnect')
+    await settle()
+    const req = m.request('svc.echo', MSG)
+    conn.emit('reconnect')
+    await expect(req).resolves.toMatchObject({ success: true })
+  })
+
+  it('a log message that fails to build does not break connect()', async () => {
+    const logger = makeLogger()
+    m.setLogger(logger)
+    // a connection whose getServer() throws: building "Connected to ..." fails
+    h.wsconnect.mockImplementationOnce(async () => {
+      const conn = new h.FakeConn()
+      conn.getServer = () => { throw new Error('no server info') }
+      h.state.conns.push(conn)
+      return conn
+    })
+
+    await expect(m.messagingService.connect(CONFIG)).resolves.toBe(h.state.conns[0])
+    await expect(m.request('svc.echo', MSG)).resolves.toMatchObject({ success: true })
+  })
+
+  it('a logger with only some levels works', async () => {
+    const logger = { error: vi.fn() }
+    m.setLogger(logger)
+    const conn = await connected()
+    await m.subscribeWithMsgHandler('x', throwingHandler)
+    conn.emit('disconnect')
+    conn.emit('reconnect')
+    await settle()
+    conn.deliver('x', MSG)
+
+    expect(logger.error).toHaveBeenCalledTimes(1)
+    await expect(m.request('svc.echo', MSG)).resolves.toMatchObject({ success: true })
+  })
+
+  it('setLogger(undefined) goes back to the default', async () => {
+    const logger = makeLogger()
+    m.setLogger(logger)
+    m.setLogger(undefined)
+    const conn = await connected()
+    await m.subscribeWithMsgHandler('x', throwingHandler)
+    conn.deliver('x', MSG)
+
+    expect(logger.error).not.toHaveBeenCalled()
+    expect(errorSpy).toHaveBeenCalledWith('[NATS]', 'Failed to decode or handle a message on x', expect.any(Error))
+  })
+})
+
+describe('status callbacks', () => {
+  it('onClose fires when disconnect() closes the connection', async () => {
+    const onClose = vi.fn()
+    await m.messagingService.connect(CONFIG, { onClose })
+    await settle()
+
+    await m.messagingService.disconnect()
+    await settle()
+
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('disconnect() clears its drain timer when the drain finishes quickly', async () => {
+    await connected()
+    await m.messagingService.disconnect()
+    expect(vi.getTimerCount()).toBe(0)
   })
 })
