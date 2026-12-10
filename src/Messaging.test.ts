@@ -324,7 +324,7 @@ describe('subscriptions', () => {
   it('a subscription cancelled by unsubscribe before connecting rejects with "cancelled"', async () => {
     const p = m.subscribeWithMsgHandler('x', vi.fn())
     const assertion = expect(p).rejects.toThrow('was cancelled')
-    const unsub = m.unsubscribe('x') // resolves only once a connection exists
+    const unsub = m.unsubscribe('x') // resolves right away: nothing to drain yet
     await connected()
     await assertion
     await unsub
@@ -495,5 +495,36 @@ describe('reconnectIfNeeded', () => {
     await a
 
     expect(h.wsconnect).toHaveBeenCalledTimes(2)
+  })
+})
+describe('fixes', () => {
+  it('unsubscribe() of a subscription still waiting for a connection resolves right away', async () => {
+    const p = m.subscribeWithMsgHandler('x', vi.fn())
+    const assertion = expect(p).rejects.toThrow('was cancelled')
+
+    let done = false
+    m.unsubscribe('x').then(() => { done = true })
+    await settle()
+    expect(done).toBe(true) // no connection yet, but it didn't wait for one
+
+    const conn = await connected()
+    await assertion
+    expect(conn.subs).toHaveLength(0) // no NATS subscription was created
+  })
+
+  it('reconnect() opens a new connection even if the current one is draining', async () => {
+    const conn1 = await connected()
+    // app code drains the connection returned by connect() itself;
+    // hangDrain keeps it in the "draining" state
+    conn1.hangDrain = true
+    conn1.drain()
+    expect(conn1.isDraining()).toBe(true)
+
+    await m.messagingService.reconnect()
+    await settle()
+
+    expect(h.wsconnect).toHaveBeenCalledTimes(2) // a new connection was opened
+    await expect(m.request('svc.echo', MSG)).resolves.toMatchObject({ success: true })
+    expect(h.state.conns[1].request).toHaveBeenCalledTimes(1)
   })
 })

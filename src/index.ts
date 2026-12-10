@@ -512,7 +512,6 @@ class MessagingService {
    * before connecting.
    */
   async reconnect(): Promise<void> {
-    if (this.conn && this.conn.isDraining()) return;
     const handlers = [...this.handlers]
     await this.disconnect()
     for (const [channel, cb] of handlers) this.subscribeInner(channel, cb);
