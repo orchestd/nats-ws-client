@@ -314,14 +314,14 @@ class MessagingService {
     const input = this.config.headers
     const defaults = typeof input === 'function' ? input() : input
     const merged: HeaderValues = { ...defaults, ...perCall }
-    let hdrs: MsgHdrs | undefined
-    for (const [key, value] of Object.entries(merged)) {
-      if (value === undefined) continue
-      for (const v of Array.isArray(value) ? value : [value]) {
-        hdrs ??= createHeaders()
-        hdrs.append(key, v)
-      }
-    }
+
+    const pairs = Object.entries(merged).flatMap(([key, value]) =>
+      value === undefined ? [] : (Array.isArray(value) ? value : [value]).map(v => [key, v] as const)
+    )
+    if (pairs.length === 0) return undefined
+
+    const hdrs = createHeaders()
+    for (const [key, v] of pairs) hdrs.append(key, v)
     return hdrs
   }
 
