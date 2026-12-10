@@ -325,7 +325,15 @@ class MessagingService {
     return hdrs
   }
 
-  /** Public subscribe: wraps the app's handler so it gets decoded messages and can't break the subscription. */
+  /**
+   * Public subscribe: wraps the app's handler so it gets decoded messages and
+   * can't break the subscription.
+   *
+   * Resolves once the NATS subscription is live, so `await subscribe(...)` (or
+   * `.then`) before a request/publish whose reply should arrive on it. While
+   * there is no connection it keeps waiting, with no timeout: don't await it to
+   * drive the UI; use the connection status callbacks for that.
+   */
   subscribe(
     channel: string,
     msgHandler: (channel: string, data: Message) => void
@@ -419,6 +427,9 @@ class MessagingService {
   /**
    * Stops the subscription to `channel` and forgets it, so it isn't
    * subscribed again on a future connection.
+   *
+   * Never waits for a connection: a subscription that is still waiting for
+   * one is just cancelled. A live one is drained.
    */
   async unsubscribe(channel: string) {
     const p = this.subscriptions.get(channel)
@@ -428,15 +439,21 @@ class MessagingService {
     this.subscriptions.delete(channel)
     this.handlers.delete(channel)
 
-    if (p) {
-      try {
-        // Waits for the subscription to exist (so, for a connection), then
-        // drains it: lets messages already received be handled, then stops.
-        const sub = await p
-        await sub.drain()
-      } catch (err) {
-        console.error(`[NATS] Error draining ${channel}:`, err);
-      }
+    if (!p) return
+
+    try {
+      // null if p is still waiting for a connection (when p has already
+      // settled, it wins the race because it's listed first)
+      const sub = await Promise.race([p, null])
+
+      // Still waiting: no NATS subscription exists yet, and the cancelled
+      // mark above makes sure none will be created. Nothing to drain.
+      if (!sub) return
+
+      // Live: drain it (lets messages already received be handled, then stops).
+      await sub.drain()
+    } catch (err) {
+      console.error(`[NATS] Error draining ${channel}:`, err);
     }
   }
 
